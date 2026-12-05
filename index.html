@@ -1,0 +1,324 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<title>Manifest probe</title>
+<style>
+  :root { --bg:#fff; --fg:#111; --mut:#666; --line:#ddd; --ok:#0a7a3d; --bad:#b00020; --btn:#111; }
+  * { box-sizing: border-box; }
+  body { margin:0; padding:12px; font:15px/1.4 system-ui,-apple-system,Segoe UI,Roboto,sans-serif; color:var(--fg); background:var(--bg); }
+  h1 { font-size:18px; margin:0 0 4px; }
+  h2 { font-size:15px; margin:18px 0 6px; padding-top:10px; border-top:1px solid var(--line); }
+  p { margin:4px 0 8px; color:var(--mut); font-size:13px; }
+  button { display:block; width:100%; min-height:44px; margin:6px 0; padding:10px 12px; font-size:15px; color:#fff; background:var(--btn); border:0; border-radius:8px; }
+  button.alt { background:#fff; color:var(--fg); border:1px solid var(--fg); }
+  input[type=file] { width:100%; min-height:44px; margin:6px 0; }
+  input[type=text] { width:100%; min-height:40px; padding:6px 8px; font-size:15px; border:1px solid var(--line); border-radius:6px; }
+  video { width:100%; max-height:240px; background:#000; border-radius:8px; margin:6px 0; }
+  pre, textarea { width:100%; margin:6px 0; padding:8px; font:12px/1.4 ui-monospace,Menlo,Consolas,monospace; background:#f5f5f5; border:1px solid var(--line); border-radius:6px; white-space:pre-wrap; word-break:break-word; }
+  pre { max-height:220px; overflow:auto; }
+  textarea { height:160px; }
+  .meter { height:10px; background:#eee; border-radius:5px; overflow:hidden; margin:6px 0; }
+  .meter > div { height:100%; width:0; background:var(--ok); }
+</style>
+</head>
+<body>
+<h1>Manifest probe</h1>
+<p>Tests what this WebView allows. Run each block, then build the report at the bottom and send it to Frank.</p>
+
+<h2>1. Environment</h2>
+<button id="btnEnv">Run environment check</button>
+<button id="btnConnect" class="alt">Wallet: connect and read chain</button>
+
+<h2>2. Camera and microphone (getUserMedia)</h2>
+<p>Records 6 seconds. Say a few words while it runs.</p>
+<button id="btnA">Voice only, 6s (start here)</button>
+<button id="btnAV" class="alt">Video + audio, 6s</button>
+<button id="btnV" class="alt">Video only, 6s</button>
+<div class="meter"><div id="level"></div></div>
+<video id="preview" playsinline muted></video>
+<div id="playback"></div>
+
+<h2>3. File input capture</h2>
+<p>Opens the native camera or recorder if the WebView allows it.</p>
+<input id="fileVideo" type="file" accept="video/*" capture="user">
+<input id="fileAudio" type="file" accept="audio/*" capture>
+<input id="fileImage" type="file" accept="image/*" capture="user">
+<input id="filePlain" type="file" accept="video/*,audio/*,image/*">
+
+<h2>4. MiniPay native methods</h2>
+<button id="btnQr" class="alt">minipay_scanQrCode</button>
+<button id="btnContact" class="alt">minipay_requestContact</button>
+
+<h2>5. Speech recognition (on-device)</h2>
+<input id="lang" type="text" value="en-US" aria-label="language">
+<button id="btnSpeech" class="alt">Listen 8s and transcribe</button>
+
+<h2>6. Report</h2>
+<pre id="summary"></pre>
+<button id="btnReport">Build report</button>
+<textarea id="report" readonly placeholder="Report appears here"></textarea>
+<button id="btnCopy" class="alt">Copy report</button>
+<button id="btnShare" class="alt">Share report</button>
+
+<h2>Log</h2>
+<pre id="log"></pre>
+
+<script>
+(function () {
+  'use strict';
+  var results = {};
+  var $ = function (id) { return document.getElementById(id); };
+  var currentStream = null;
+  var audioCtx = null;
+
+  function log(msg) {
+    var t = new Date().toISOString().slice(11, 19);
+    var el = $('log');
+    el.textContent += '[' + t + '] ' + msg + '\n';
+    el.scrollTop = el.scrollHeight;
+  }
+  function renderSummary() {
+    $('summary').textContent = Object.keys(results).map(function (k) { return k + ': ' + results[k]; }).join('\n');
+  }
+  function setRes(k, v) { results[k] = String(v); log(k + ': ' + v); renderSummary(); }
+  function sleep(ms) { return new Promise(function (r) { setTimeout(r, ms); }); }
+  function errStr(e) { return (e && e.name ? e.name : 'Error') + ': ' + (e && e.message ? e.message : String(e)); }
+
+  function stopStream() {
+    if (currentStream) { currentStream.getTracks().forEach(function (t) { t.stop(); }); currentStream = null; }
+    var v = $('preview'); v.srcObject = null;
+    if (audioCtx) { try { audioCtx.close(); } catch (e) {} audioCtx = null; }
+  }
+
+  function pickMime(hasVideo) {
+    if (typeof MediaRecorder === 'undefined' || !MediaRecorder.isTypeSupported) return '';
+    var list = hasVideo
+      ? ['video/mp4;codecs=avc1,mp4a.40.2', 'video/mp4', 'video/webm;codecs=vp9,opus', 'video/webm;codecs=vp8,opus', 'video/webm']
+      : ['audio/mp4', 'audio/webm;codecs=opus', 'audio/webm', 'audio/ogg;codecs=opus'];
+    for (var i = 0; i < list.length; i++) { if (MediaRecorder.isTypeSupported(list[i])) return list[i]; }
+    return '';
+  }
+
+  async function sha256Hex(buf) {
+    var d = await crypto.subtle.digest('SHA-256', buf);
+    return Array.prototype.map.call(new Uint8Array(d), function (b) { return ('0' + b.toString(16)).slice(-2); }).join('');
+  }
+
+  /* 1. environment */
+  async function env() {
+    var eth = window.ethereum;
+    setRes('env.isMiniPay', !!(eth && eth.isMiniPay));
+    setRes('env.userAgent', navigator.userAgent);
+    setRes('env.secureContext', window.isSecureContext);
+    setRes('env.viewport', window.innerWidth + 'x' + window.innerHeight);
+    setRes('env.mediaDevices', !!(navigator.mediaDevices && navigator.mediaDevices.getUserMedia));
+    setRes('env.MediaRecorder', typeof MediaRecorder);
+    if (typeof MediaRecorder !== 'undefined' && MediaRecorder.isTypeSupported) {
+      var types = ['video/mp4;codecs=avc1,mp4a.40.2', 'video/mp4', 'video/webm;codecs=vp9,opus', 'video/webm;codecs=vp8,opus', 'video/webm', 'audio/mp4', 'audio/webm;codecs=opus', 'audio/webm', 'audio/ogg;codecs=opus'];
+      setRes('env.mimeTypes', types.filter(function (t) { return MediaRecorder.isTypeSupported(t); }).join(' | ') || 'none');
+    }
+    setRes('env.SpeechRecognition', !!(window.SpeechRecognition || window.webkitSpeechRecognition));
+    setRes('env.FaceDetector', 'FaceDetector' in window);
+    setRes('env.AudioContext', !!(window.AudioContext || window.webkitAudioContext));
+    setRes('env.cryptoSubtle', !!(window.crypto && window.crypto.subtle));
+    setRes('env.clipboardWrite', !!(navigator.clipboard && navigator.clipboard.writeText));
+    setRes('env.share', !!navigator.share);
+    setRes('env.Notification', typeof Notification === 'undefined' ? 'n/a' : Notification.permission);
+    setRes('env.wakeLock', 'wakeLock' in navigator);
+    if (navigator.mediaDevices && navigator.mediaDevices.enumerateDevices) {
+      try {
+        var devs = await navigator.mediaDevices.enumerateDevices();
+        var count = { videoinput: 0, audioinput: 0, audiooutput: 0 };
+        devs.forEach(function (d) { if (count[d.kind] !== undefined) count[d.kind]++; });
+        setRes('env.devices', JSON.stringify(count));
+      } catch (e) { setRes('env.devices', 'FAIL ' + errStr(e)); }
+    }
+    if (navigator.permissions && navigator.permissions.query) {
+      var names = ['camera', 'microphone'];
+      for (var i = 0; i < names.length; i++) {
+        try { var p = await navigator.permissions.query({ name: names[i] }); setRes('env.permission.' + names[i], p.state); }
+        catch (e) { setRes('env.permission.' + names[i], 'n/a (' + errStr(e) + ')'); }
+      }
+    } else { setRes('env.permissions', 'n/a'); }
+  }
+
+  async function connect() {
+    var eth = window.ethereum;
+    if (!eth) { setRes('wallet.connect', 'FAIL no window.ethereum (not inside MiniPay)'); return; }
+    try {
+      var accts = await eth.request({ method: 'eth_requestAccounts' });
+      setRes('wallet.account', accts && accts[0] ? accts[0].slice(0, 8) + '...' + accts[0].slice(-4) : 'none');
+      var chain = await eth.request({ method: 'eth_chainId' });
+      setRes('wallet.chainId', chain + ' (' + parseInt(chain, 16) + ')');
+    } catch (e) { setRes('wallet.connect', 'FAIL ' + errStr(e)); }
+  }
+
+  /* 2. recording */
+  function startMeter(stream, name) {
+    var peak = { v: 0 };
+    try {
+      var AC = window.AudioContext || window.webkitAudioContext;
+      if (!AC || stream.getAudioTracks().length === 0) return peak;
+      audioCtx = new AC();
+      var src = audioCtx.createMediaStreamSource(stream);
+      var an = audioCtx.createAnalyser();
+      an.fftSize = 512;
+      src.connect(an);
+      var data = new Uint8Array(an.fftSize);
+      var tick = function () {
+        if (!audioCtx) return;
+        an.getByteTimeDomainData(data);
+        var m = 0;
+        for (var i = 0; i < data.length; i++) { var d = Math.abs(data[i] - 128) / 128; if (d > m) m = d; }
+        if (m > peak.v) peak.v = m;
+        $('level').style.width = Math.min(100, Math.round(m * 200)) + '%';
+        requestAnimationFrame(tick);
+      };
+      tick();
+    } catch (e) { setRes(name + '.meter', 'FAIL ' + errStr(e)); }
+    return peak;
+  }
+
+  async function recordTest(name, constraints, seconds) {
+    stopStream();
+    $('playback').innerHTML = '';
+    var stream;
+    try { stream = await navigator.mediaDevices.getUserMedia(constraints); }
+    catch (e) { setRes(name + '.getUserMedia', 'FAIL ' + errStr(e)); return; }
+    currentStream = stream;
+    setRes(name + '.getUserMedia', 'ok ' + stream.getTracks().map(function (t) { return t.kind + '/' + t.readyState; }).join(', '));
+
+    if (constraints.video) {
+      var v = $('preview');
+      v.srcObject = stream; v.muted = true; v.setAttribute('playsinline', '');
+      try { await v.play(); setRes(name + '.preview', 'ok'); } catch (e) { setRes(name + '.preview', 'FAIL ' + errStr(e)); }
+    }
+    if (typeof MediaRecorder === 'undefined') { setRes(name + '.record', 'FAIL no MediaRecorder'); stopStream(); return; }
+
+    var mime = pickMime(!!constraints.video);
+    var rec;
+    try { rec = mime ? new MediaRecorder(stream, { mimeType: mime }) : new MediaRecorder(stream); }
+    catch (e) { setRes(name + '.record', 'FAIL ' + errStr(e)); stopStream(); return; }
+
+    var chunks = [];
+    rec.ondataavailable = function (e) { if (e.data && e.data.size) chunks.push(e.data); };
+    rec.onerror = function (e) { setRes(name + '.recorderError', e.error ? errStr(e.error) : 'unknown'); };
+    var stopped = new Promise(function (res) { rec.onstop = res; });
+    var peak = startMeter(stream, name);
+    var t0 = Date.now();
+    rec.start(1000);
+    await sleep(seconds * 1000);
+    try { rec.stop(); } catch (e) {}
+    await stopped;
+    var ms = Date.now() - t0;
+    stopStream();
+    $('level').style.width = '0';
+
+    var blob = new Blob(chunks, { type: rec.mimeType || mime || '' });
+    setRes(name + '.record', (blob.size > 0 ? 'ok ' : 'FAIL empty ') + blob.size + ' bytes, ' + (rec.mimeType || mime || 'default') + ', chunks=' + chunks.length + ', ' + ms + 'ms');
+    if (constraints.audio) setRes(name + '.audioPeak', peak.v.toFixed(3) + (peak.v < 0.02 ? ' (silent or very quiet)' : ' (signal present)'));
+    if (blob.size === 0) return;
+
+    if (window.crypto && crypto.subtle) {
+      try { var h = await sha256Hex(await blob.arrayBuffer()); setRes(name + '.sha256', h.slice(0, 16) + '...'); }
+      catch (e) { setRes(name + '.sha256', 'FAIL ' + errStr(e)); }
+    }
+    var el = document.createElement(constraints.video ? 'video' : 'audio');
+    el.controls = true; el.setAttribute('playsinline', ''); el.style.width = '100%';
+    el.src = URL.createObjectURL(blob);
+    $('playback').appendChild(el);
+  }
+
+  /* 3. file inputs */
+  function wireFile(id, label) {
+    $(id).addEventListener('change', function (e) {
+      var f = e.target.files && e.target.files[0];
+      if (!f) { setRes('file.' + label, 'no file selected'); return; }
+      setRes('file.' + label, 'ok ' + f.name + ', ' + f.type + ', ' + f.size + ' bytes');
+    });
+  }
+
+  /* 4. native methods */
+  async function nativeCall(method, key) {
+    var eth = window.ethereum;
+    if (!eth) { setRes(key, 'FAIL no window.ethereum'); return; }
+    try {
+      var r = await eth.request({ method: method, params: [] });
+      setRes(key, 'ok ' + (typeof r === 'string' ? r.slice(0, 60) : JSON.stringify(r).slice(0, 80)));
+    } catch (e) { setRes(key, 'FAIL ' + errStr(e)); }
+  }
+
+  /* 5. speech */
+  async function speech() {
+    var SR = window.SpeechRecognition || window.webkitSpeechRecognition;
+    if (!SR) { setRes('speech', 'FAIL SpeechRecognition not available'); return; }
+    var r = new SR();
+    r.lang = $('lang').value || 'en-US';
+    r.interimResults = true; r.continuous = true;
+    var text = '';
+    r.onresult = function (e) {
+      var s = '';
+      for (var i = 0; i < e.results.length; i++) s += e.results[i][0].transcript + ' ';
+      text = s.trim();
+    };
+    r.onerror = function (e) { setRes('speech.error', e.error || 'unknown'); };
+    var ended = new Promise(function (res) { r.onend = res; });
+    try { r.start(); setRes('speech.start', 'ok, speak now'); } catch (e) { setRes('speech', 'FAIL ' + errStr(e)); return; }
+    await sleep(8000);
+    try { r.stop(); } catch (e) {}
+    await Promise.race([ended, sleep(1500)]);
+    setRes('speech.transcript', text ? '"' + text.slice(0, 120) + '"' : 'empty');
+  }
+
+  /* 6. report */
+  function buildReport() {
+    var out = { probe: 'manifest-probe-v1', at: new Date().toISOString(), results: results };
+    var txt = JSON.stringify(out, null, 2);
+    $('report').value = txt;
+    return txt;
+  }
+  async function copyReport() {
+    var txt = $('report').value || buildReport();
+    try {
+      if (navigator.clipboard && navigator.clipboard.writeText) { await navigator.clipboard.writeText(txt); setRes('report.copy', 'ok clipboard'); return; }
+    } catch (e) { log('clipboard failed: ' + errStr(e)); }
+    try {
+      var ta = $('report'); ta.removeAttribute('readonly'); ta.focus(); ta.select();
+      var ok = document.execCommand('copy'); ta.setAttribute('readonly', '');
+      setRes('report.copy', ok ? 'ok execCommand' : 'FAIL select the text and copy manually');
+    } catch (e) { setRes('report.copy', 'FAIL ' + errStr(e)); }
+  }
+  async function shareReport() {
+    var txt = $('report').value || buildReport();
+    if (!navigator.share) { setRes('report.share', 'FAIL navigator.share not available'); return; }
+    try { await navigator.share({ title: 'Manifest probe report', text: txt }); setRes('report.share', 'ok'); }
+    catch (e) { setRes('report.share', 'FAIL ' + errStr(e)); }
+  }
+
+  function guard(fn) { return function () { fn().catch(function (e) { log('unexpected: ' + errStr(e)); }); }; }
+
+  $('btnEnv').addEventListener('click', guard(env));
+  $('btnConnect').addEventListener('click', guard(connect));
+  $('btnAV').addEventListener('click', guard(function () { return recordTest('av', { video: { facingMode: 'user' }, audio: true }, 6); }));
+  $('btnA').addEventListener('click', guard(function () { return recordTest('audio', { audio: true }, 6); }));
+  $('btnV').addEventListener('click', guard(function () { return recordTest('video', { video: { facingMode: 'user' } }, 6); }));
+  wireFile('fileVideo', 'capture.video');
+  wireFile('fileAudio', 'capture.audio');
+  wireFile('fileImage', 'capture.image');
+  wireFile('filePlain', 'picker.any');
+  $('btnQr').addEventListener('click', guard(function () { return nativeCall('minipay_scanQrCode', 'native.scanQrCode'); }));
+  $('btnContact').addEventListener('click', guard(function () { return nativeCall('minipay_requestContact', 'native.requestContact'); }));
+  $('btnSpeech').addEventListener('click', guard(speech));
+  $('btnReport').addEventListener('click', buildReport);
+  $('btnCopy').addEventListener('click', guard(copyReport));
+  $('btnShare').addEventListener('click', guard(shareReport));
+
+  window.addEventListener('error', function (e) { log('window error: ' + e.message); });
+  window.addEventListener('unhandledrejection', function (e) { log('unhandled: ' + (e.reason && e.reason.message ? e.reason.message : e.reason)); });
+  log('probe loaded');
+})();
+</script>
+</body>
+</html>
