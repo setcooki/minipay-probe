@@ -3,11 +3,11 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
-<title>Manifest probe</title>
+<title>Manifest probe v2</title>
 <style>
   :root { --bg:#fff; --fg:#111; --mut:#666; --line:#ddd; --ok:#0a7a3d; --bad:#b00020; --btn:#111; }
   * { box-sizing: border-box; }
-  body { margin:0; padding:12px; font:15px/1.4 system-ui,-apple-system,Segoe UI,Roboto,sans-serif; color:var(--fg); background:var(--bg); }
+  body { margin:0; padding:12px 12px 90px; font:15px/1.4 system-ui,-apple-system,Segoe UI,Roboto,sans-serif; color:var(--fg); background:var(--bg); }
   h1 { font-size:18px; margin:0 0 4px; }
   h2 { font-size:15px; margin:18px 0 6px; padding-top:10px; border-top:1px solid var(--line); }
   p { margin:4px 0 8px; color:var(--mut); font-size:13px; }
@@ -21,11 +21,12 @@
   textarea { height:160px; }
   .meter { height:10px; background:#eee; border-radius:5px; overflow:hidden; margin:6px 0; }
   .meter > div { height:100%; width:0; background:var(--ok); }
+  #toast { position:fixed; left:0; right:0; bottom:0; padding:10px 12px calc(10px + env(safe-area-inset-bottom)); background:#111; color:#fff; font:12px/1.35 ui-monospace,Menlo,Consolas,monospace; max-height:84px; overflow:hidden; z-index:10; }
 </style>
 </head>
 <body>
-<h1>Manifest probe</h1>
-<p>Tests what this WebView allows. Run each block, then build the report at the bottom and send it to Frank.</p>
+<h1>Manifest probe v2</h1>
+<p>Tests what this WebView allows. The bar at the bottom shows the latest result. Run each block, then build the report at the bottom and send it to Frank.</p>
 
 <h2>1. Environment</h2>
 <button id="btnEnv">Run environment check</button>
@@ -51,9 +52,12 @@
 <button id="btnQr" class="alt">minipay_scanQrCode</button>
 <button id="btnContact" class="alt">minipay_requestContact</button>
 
-<h2>5. Speech recognition (on-device)</h2>
+<h2>5. Speech recognition</h2>
+<p>Tap, then say a full sentence for 8 seconds. Every event is logged.</p>
 <input id="lang" type="text" value="en-US" aria-label="language">
 <button id="btnSpeech" class="alt">Listen 8s and transcribe</button>
+<button id="btnSpeechMic" class="alt">Speech after mic permission warm-up</button>
+<pre id="speechOut">speech events appear here</pre>
 
 <h2>6. Report</h2>
 <pre id="summary"></pre>
@@ -64,6 +68,8 @@
 
 <h2>Log</h2>
 <pre id="log"></pre>
+
+<div id="toast">probe v2 loaded</div>
 
 <script>
 (function () {
@@ -78,6 +84,7 @@
     var el = $('log');
     el.textContent += '[' + t + '] ' + msg + '\n';
     el.scrollTop = el.scrollHeight;
+    $('toast').textContent = String(msg).slice(0, 220);
   }
   function renderSummary() {
     $('summary').textContent = Object.keys(results).map(function (k) { return k + ': ' + results[k]; }).join('\n');
@@ -119,7 +126,8 @@
       var types = ['video/mp4;codecs=avc1,mp4a.40.2', 'video/mp4', 'video/webm;codecs=vp9,opus', 'video/webm;codecs=vp8,opus', 'video/webm', 'audio/mp4', 'audio/webm;codecs=opus', 'audio/webm', 'audio/ogg;codecs=opus'];
       setRes('env.mimeTypes', types.filter(function (t) { return MediaRecorder.isTypeSupported(t); }).join(' | ') || 'none');
     }
-    setRes('env.SpeechRecognition', !!(window.SpeechRecognition || window.webkitSpeechRecognition));
+    setRes('env.SpeechRecognition', !!window.SpeechRecognition);
+    setRes('env.webkitSpeechRecognition', !!window.webkitSpeechRecognition);
     setRes('env.FaceDetector', 'FaceDetector' in window);
     setRes('env.AudioContext', !!(window.AudioContext || window.webkitAudioContext));
     setRes('env.cryptoSubtle', !!(window.crypto && window.crypto.subtle));
@@ -251,32 +259,58 @@
   }
 
   /* 5. speech */
-  async function speech() {
+  function sp(msg) {
+    var el = $('speechOut');
+    var t = new Date().toISOString().slice(14, 19);
+    el.textContent += '\n' + t + ' ' + msg;
+    el.scrollTop = el.scrollHeight;
+    results['speech.events'] = (results['speech.events'] || '') + msg + '; ';
+    log('speech: ' + msg);
+    renderSummary();
+  }
+  async function speech(warmMic) {
+    $('speechOut').textContent = 'speech events:';
+    results['speech.events'] = '';
     var SR = window.SpeechRecognition || window.webkitSpeechRecognition;
     if (!SR) { setRes('speech', 'FAIL SpeechRecognition not available'); return; }
-    var r = new SR();
+    sp('constructor found (' + (window.SpeechRecognition ? 'standard' : 'webkit') + ')');
+    if (warmMic) {
+      try {
+        var s = await navigator.mediaDevices.getUserMedia({ audio: true });
+        sp('mic warm-up ok');
+        s.getTracks().forEach(function (t) { t.stop(); });
+      } catch (e) { sp('mic warm-up FAIL ' + errStr(e)); }
+    }
+    var r;
+    try { r = new SR(); } catch (e) { sp('new FAIL ' + errStr(e)); setRes('speech', 'FAIL ' + errStr(e)); return; }
     r.lang = $('lang').value || 'en-US';
-    r.interimResults = true; r.continuous = true;
+    r.interimResults = true;
+    r.continuous = false;
+    r.maxAlternatives = 1;
     var text = '';
+    var evs = ['start', 'audiostart', 'soundstart', 'speechstart', 'speechend', 'soundend', 'audioend', 'nomatch', 'end'];
+    evs.forEach(function (n) { r.addEventListener(n, function () { sp(n); }); });
     r.onresult = function (e) {
       var s = '';
       for (var i = 0; i < e.results.length; i++) s += e.results[i][0].transcript + ' ';
       text = s.trim();
+      sp('result: "' + text.slice(0, 80) + '"' + (e.results[e.results.length - 1].isFinal ? ' (final)' : ''));
     };
-    r.onerror = function (e) { setRes('speech.error', e.error || 'unknown'); };
-    var ended = new Promise(function (res) { r.onend = res; });
-    try { r.start(); setRes('speech.start', 'ok, speak now'); } catch (e) { setRes('speech', 'FAIL ' + errStr(e)); return; }
+    r.onerror = function (e) { sp('error: ' + (e.error || 'unknown') + (e.message ? ' / ' + e.message : '')); setRes('speech.error', (e.error || 'unknown')); };
+    var ended = new Promise(function (res) { r.addEventListener('end', res); });
+    try { r.start(); sp('start() called, speak now'); } catch (e) { sp('start() FAIL ' + errStr(e)); setRes('speech', 'FAIL ' + errStr(e)); return; }
     await sleep(8000);
     try { r.stop(); } catch (e) {}
-    await Promise.race([ended, sleep(1500)]);
+    await Promise.race([ended, sleep(2000)]);
     setRes('speech.transcript', text ? '"' + text.slice(0, 120) + '"' : 'empty');
   }
 
   /* 6. report */
   function buildReport() {
-    var out = { probe: 'manifest-probe-v1', at: new Date().toISOString(), results: results };
+    var out = { probe: 'manifest-probe-v2', at: new Date().toISOString(), results: results };
     var txt = JSON.stringify(out, null, 2);
     $('report').value = txt;
+    log('report built, ' + txt.length + ' chars');
     return txt;
   }
   async function copyReport() {
@@ -297,7 +331,7 @@
     catch (e) { setRes('report.share', 'FAIL ' + errStr(e)); }
   }
 
-  function guard(fn) { return function () { fn().catch(function (e) { log('unexpected: ' + errStr(e)); }); }; }
+  function guard(fn) { return function () { log('button tapped'); fn().catch(function (e) { log('unexpected: ' + errStr(e)); }); }; }
 
   $('btnEnv').addEventListener('click', guard(env));
   $('btnConnect').addEventListener('click', guard(connect));
@@ -310,14 +344,15 @@
   wireFile('filePlain', 'picker.any');
   $('btnQr').addEventListener('click', guard(function () { return nativeCall('minipay_scanQrCode', 'native.scanQrCode'); }));
   $('btnContact').addEventListener('click', guard(function () { return nativeCall('minipay_requestContact', 'native.requestContact'); }));
-  $('btnSpeech').addEventListener('click', guard(speech));
+  $('btnSpeech').addEventListener('click', guard(function () { return speech(false); }));
+  $('btnSpeechMic').addEventListener('click', guard(function () { return speech(true); }));
   $('btnReport').addEventListener('click', buildReport);
   $('btnCopy').addEventListener('click', guard(copyReport));
   $('btnShare').addEventListener('click', guard(shareReport));
 
   window.addEventListener('error', function (e) { log('window error: ' + e.message); });
   window.addEventListener('unhandledrejection', function (e) { log('unhandled: ' + (e.reason && e.reason.message ? e.reason.message : e.reason)); });
-  log('probe loaded');
+  log('probe v2 loaded');
 })();
 </script>
 </body>
